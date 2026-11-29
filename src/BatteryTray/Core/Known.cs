@@ -41,6 +41,7 @@ public static class Known
         ["2DC8:310A"] = L.T("Pelo dongle não há caminho: o XInput informa \"com fio\" falso. Pelo Bluetooth o Windows informa.", "No path through the dongle: XInput falsely reports \"wired\". Over Bluetooth, Windows reports it."),
         ["04CA:00BD"] = L.T("Sem caminho de bateria por este receptor: o teclado só responde a um comando que ninguém documentou.", "No battery path through this receiver: the keyboard only answers a command nobody has documented."),
         ["0951:16B7"] = L.T("Teclado com fio, sem bateria.", "Wired keyboard, no battery."),
+        ["06CB:7F28"] = L.T("Touchpad integrado, sem bateria.", "Built-in touchpad, no battery."),
     };
 
     /// <summary>Tipo por VID:PID, para o icone. O que nao estiver aqui cai na inferencia por usage.</summary>
@@ -62,6 +63,7 @@ public static class Known
         ["045E:02FF"] = DeviceKind.Gamepad,
         ["0951:16B7"] = DeviceKind.Keyboard,
         ["04CA:00BD"] = DeviceKind.Keyboard,
+        ["06CB:7F28"] = DeviceKind.Mouse,
     };
 
     /// <summary>Aparelhos que so falam pelo cabo; o resto dos HID conhecidos vem por dongle.</summary>
@@ -112,7 +114,7 @@ public static class Known
         }
 
         string n = name.ToLowerInvariant();
-        if (n.Contains("mouse")) return DeviceKind.Mouse;
+        if (n.Contains("mouse") || n.Contains("gravastar")) return DeviceKind.Mouse;
         if (n.Contains("keyboard") || n.Contains("teclado")) return DeviceKind.Keyboard;
         if (n.Contains("controller") || n.Contains("gamepad") || n.Contains("8bitdo") || n.Contains("dualsense")) return DeviceKind.Gamepad;
         if (n.Contains("buds") || n.Contains("headset") || n.Contains("headphone") || n.Contains("earbud") || n.Contains("fone")) return DeviceKind.Headset;

@@ -117,6 +117,16 @@ internal static partial class SelfTest
         }).Single();
         Check("compx names confirmed zaopin receiver", zaopin.DisplayName == "Zaopin ZPW MAX (8K)");
 
+        var gravastarUsb = new CompxProvider().Discover(new[]
+        {
+            new HidCollection { Path = @"\\?\hid#vid_3554&pid_f533#test", Vid = 0x3554, Pid = 0xF533 },
+        }).Single();
+        Check("compx names gravastar mercury x pro", gravastarUsb.DisplayName == "GravaStar Mercury X PRO");
+        Check("compx ignores ble gatt path", !new CompxProvider().Discover(new[]
+        {
+            new HidCollection { Path = @"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&023554_pid&f533", Vid = 0x3554, Pid = 0xF533 },
+        }).Any());
+
         // --- AULA F75: the only emitted command is the documented battery getter. ---
         var aula = AulaF75Provider.BuildRequest();
         Check("aula request 13 4A with checksum", aula.Length == 20 && aula[0] == 0x13 && aula[1] == 0x4A && aula[19] == 0x5D);
@@ -417,11 +427,13 @@ internal static partial class SelfTest
         Check("beco do 8BitDo cita o Bluetooth", Known.DeadEndReason(0x2DC8, 0x310A)?.Contains("Bluetooth") == true);
         Check("beco do V9 PRO cita o Bluetooth", Known.DeadEndReason(0x291D, 0x385D)?.Contains("Bluetooth") == true);
         Check("beco do teclado Dell registrado", Known.DeadEndReason(0x04CA, 0x00BD)?.Contains("comando") == true);
+        Check("beco do touchpad synaptics registrado", Known.DeadEndReason(0x06CB, 0x7F28)?.Contains("Touchpad") == true);
 
         // --- Tipo do aparelho (icone da linha) ---
         Check("bt classico de audio e' fone", Known.BluetoothKind(0x240404, "Moondrop Space Travel") == DeviceKind.Headset);
         Check("bt classico do DualSense e' controle", Known.BluetoothKind(0x2508, "DualSense Wireless Controller") == DeviceKind.Gamepad);
         Check("ble sem classe cai no nome", Known.BluetoothKind(null, "Rapoo BT Mouse") == DeviceKind.Mouse);
+        Check("ble gravastar e' mouse", Known.BluetoothKind(null, "GravaStar X PRO") == DeviceKind.Mouse);
         Check("ble R1mouse1 e' mouse", Known.BluetoothKind(null, "R1mouse1") == DeviceKind.Mouse);
         Check("ble 8BitDo e' controle", Known.BluetoothKind(null, "8BitDo Ultimate 2C Wireless") == DeviceKind.Gamepad);
         Check("nome desconhecido e' generico", Known.BluetoothKind(null, "Desview") == DeviceKind.Generic);

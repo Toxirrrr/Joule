@@ -92,6 +92,10 @@ public sealed class Settings
     [JsonPropertyName("onboardingDone")]
     public bool OnboardingDone { get; set; }
 
+    /// <summary>Auto-switch Windows playback between ATK Mercury dongle and internal speakers.</summary>
+    [JsonPropertyName("autoSwitchHeadsetAudio")]
+    public bool AutoSwitchHeadsetAudio { get; set; }
+
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     public static Settings Load()

@@ -20,24 +20,35 @@ public sealed class TrayController : IDisposable
     private readonly Settings _settings;
     private readonly ReadingService _service;
     private readonly Forms.NotifyIcon _tray;
-    private PanelWindow _panel;
+    private PanelWindow? _panel;
+    private bool _panelBusy;
     private readonly WidgetWindow _widget;
     private readonly HashSet<string> _alerted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dispatcher _ui;
 
     private System.Drawing.Icon? _currentIcon;
+    private (int Bucket, bool LightTheme)? _lastIconKey;
+    private string? _lastTooltip;
 
     /// <summary>
     /// Releitura do Bluetooth. Nao e' polling de dispositivo: le o percentual
     /// que a pilha do Windows ja guardou no devnode (SetupAPI), nada vai pelo
     /// radio. Aprovado pelo dono em 2026-10-11; o HID segue sob demanda.
     /// </summary>
-    private readonly DispatcherTimer _bluetoothTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly DispatcherTimer _bluetoothTimer = new() { Interval = TimeSpan.FromSeconds(180) };
     private RefreshResult? _last;
 
     /// <summary>Nao nulo em --demo: os dados do design no lugar da leitura de verdade.</summary>
     private readonly string? _demo;
     private string? _supportAfterReading;
+
+    private enum MercuryLinkState { Unknown, ConfirmedOn, ConfirmedOff, DongleAbsent }
+    private const int ConfirmOffThreshold = 5;
+    private readonly DispatcherTimer _mercuryAudioTimer = new() { Interval = TimeSpan.FromSeconds(6) };
+    private MercuryLinkState _mercuryState = MercuryLinkState.Unknown;
+    private int _mercuryMisses;
+    private DateTime _lastMercuryBatteryUtc = DateTime.MinValue;
+    private int _mercuryProbing;
 
     /// <summary>
     /// Atualizador (Velopack). So existe instalado pelo Setup.exe; rodando do
@@ -79,17 +90,17 @@ public sealed class TrayController : IDisposable
         Theme.Apply(Theme.Parse(settings.Appearance), settings.GlassOpacity, settings.GlassBlur);
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
-        _panel = CreatePanel();
         Theme.Changed += OnThemeChanged;
 
         _widget = new WidgetWindow(settings);
-        _widget.OpenPanelRequested += () => _panel.ShowNearTray();
+        _widget.OpenPanelRequested += () => EnsurePanel().ShowNearTray();
         _widget.RefreshRequested += () => BeginRefresh();
         _widget.PositionChanged += () => _settings.Save();
         _widget.AllowRequested += Allow;
         if (_demo?.Contains("widget") == true) _widget.PinExpanded();
 
         _currentIcon = TrayIconFactory.Create(null, _settings.LowBatteryThreshold);
+        _lastIconKey = (1, IsLightTaskbar());
         _tray = new Forms.NotifyIcon
         {
             Icon = _currentIcon,
@@ -99,12 +110,12 @@ public sealed class TrayController : IDisposable
         };
         _tray.MouseClick += (_, e) =>
         {
-            if (e.Button == Forms.MouseButtons.Left) _panel.Toggle();
+            if (e.Button == Forms.MouseButtons.Left) EnsurePanel().Toggle();
         };
         _tray.BalloonTipClicked += (_, _) =>
         {
             if (_balloonIsUpdate && _pendingUpdate is not null) ApplyUpdate();
-            else _panel.ShowNearTray();
+            else EnsurePanel().ShowNearTray();
         };
 
         if (_demo is null)
@@ -122,6 +133,8 @@ public sealed class TrayController : IDisposable
             catch (Exception ex) { Log.Error("DeviceWatch", ex); }
             _arrivalSettle.Tick += (_, _) => { _arrivalSettle.Stop(); OnArrivalSettled(); };
             _devicesSettle.Tick += (_, _) => { _devicesSettle.Stop(); RefreshLive(passive: false, bluetooth: true, notify: true); };
+            _mercuryAudioTimer.Tick += (_, _) => _ = ProbeMercuryTickAsync();
+            if (_settings.AutoSwitchHeadsetAudio) _mercuryAudioTimer.Start();
         }
 
         if (_demo is null)
@@ -142,7 +155,7 @@ public sealed class TrayController : IDisposable
             }
             catch (Exception ex) { Log.Error("Atualizador", ex); }
             if (_updateItem is not null) _updateItem.Visible = _updates is not null;
-            if (_updates is not null) _panel.SetUpdateStatus(L.T("Procurar atualização", "Check for updates"), true); // o painel nasce antes do atualizador
+            if (_updates is not null) _panel?.SetUpdateStatus(L.T("Procurar atualização", "Check for updates"), true); // o painel nasce antes do atualizador
         }
 
         Log.Write($"App iniciado (startup={startedByWindows}, exe={Autostart.ExecutablePath}, dados={AppPaths.DataDir}).");
@@ -172,7 +185,7 @@ public sealed class TrayController : IDisposable
     public void ShowOnboarding()
     {
         if (_onboarding is not null) { _onboarding.Activate(); return; }
-        _panel.Hide();
+        _panel?.Hide();
         _onboarding = new OnboardingWindow();
         _onboarding.StepChanged += OnOnboardingStep;
         _onboarding.SendDeviceRequested += ShowSendDevice;
@@ -187,7 +200,8 @@ public sealed class TrayController : IDisposable
                 _settings.OnboardingDone = true;
                 _settings.Save();
             }
-            _panel.ShowNearTray();
+            EnsurePanel().ShowNearTray();
+            MemoryOptimizer.ScheduleTrim(1500);
         };
         _onboarding.Show();
     }
@@ -209,8 +223,9 @@ public sealed class TrayController : IDisposable
         var pulse = Theme.Pulse();
         var spot = step switch { 1 => PanelWindow.Spot.Panel, 2 => PanelWindow.Spot.Refresh, _ => PanelWindow.Spot.Others };
 
-        _panel.SetShowcase(true, examples, spot, pulse);
-        if (!_panel.IsVisible) _panel.ShowNearTray();
+        var panel = EnsurePanel();
+        panel.SetShowcase(true, examples, spot, pulse);
+        if (!panel.IsVisible) panel.ShowNearTray();
         _widget.SetShowcase(step == 1, examples, pulse);
 
         _trayRing?.Close();
@@ -233,16 +248,29 @@ public sealed class TrayController : IDisposable
     {
         if (_sendDevice is not null) { _sendDevice.Activate(); return; }
         _sendDevice = new SendDeviceWindow(_last?.Devices ?? Array.Empty<DeviceEntry>());
-        _sendDevice.Closed += (_, _) => _sendDevice = null;
+        _sendDevice.Closed += (_, _) =>
+        {
+            _sendDevice = null;
+            MemoryOptimizer.ScheduleTrim(1500);
+        };
         _sendDevice.Show();
     }
 
     private void EndShowcase()
     {
-        _panel.SetShowcase(false);
+        _panel?.SetShowcase(false);
         _widget.SetShowcase(false);
         _trayRing?.Close();
         _trayRing = null;
+    }
+
+    private PanelWindow EnsurePanel()
+    {
+        if (_panel is not null) return _panel;
+        _panel = CreatePanel();
+        if (_last is not null) _panel.ShowResult(_last);
+        if (_panelBusy) _panel.SetBusy(true);
+        return _panel;
     }
 
     private PanelWindow CreatePanel()
@@ -252,6 +280,7 @@ public sealed class TrayController : IDisposable
         panel.IsVisibleChanged += (_, e) =>
         {
             if (e.NewValue is true && PanelView.ReadOnOpen(_last?.WhenUtc, DateTime.UtcNow)) BeginRefresh();
+            else if (e.NewValue is false) MemoryOptimizer.ScheduleTrim(1500);
         };
         panel.OnboardingRequested += ShowOnboarding;
         panel.SendDeviceRequested += ShowSendDevice;
@@ -260,6 +289,7 @@ public sealed class TrayController : IDisposable
         panel.UpdateRequested += () => { if (_pendingUpdate is not null) ApplyUpdate(); else CheckForUpdates(quiet: true, fromPanel: true); };
         if (_pendingUpdate is not null) panel.SetUpdateStatus(L.T($"Reiniciar e atualizar para {_pendingUpdate.TargetFullRelease.Version}", $"Restart and update to {_pendingUpdate.TargetFullRelease.Version}"), true);
         else if (_updates is null) panel.SetUpdateStatus(L.T("Só no app instalado", "Only in the installed app"), false);
+        else panel.SetUpdateStatus(L.T("Procurar atualização", "Check for updates"), true);
         panel.RestartRequested += Restart;
         panel.SettingsChanged += () =>
         {
@@ -273,6 +303,7 @@ public sealed class TrayController : IDisposable
     /// <summary>Vidro e' janela por pixel; Sistema/Solido, janela com moldura: trocar recria.</summary>
     private void OnThemeChanged() => _ui.BeginInvoke(() =>
     {
+        if (_panel is null) return;
         bool wantLayered = Theme.Layered;
         if (_panel.IsLayered == wantLayered) return;
 
@@ -304,7 +335,7 @@ public sealed class TrayController : IDisposable
     {
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add(L.T("Atualizar agora", "Refresh now"), null, (_, _) => BeginRefresh());
-        menu.Items.Add(L.T("Abrir painel", "Open panel"), null, (_, _) => _panel.ShowNearTray());
+        menu.Items.Add(L.T("Abrir painel", "Open panel"), null, (_, _) => EnsurePanel().ShowNearTray());
         menu.Items.Add(new Forms.ToolStripSeparator());
 
         var autostartItem = new Forms.ToolStripMenuItem(L.T("Iniciar com o Windows", "Start with Windows"))
@@ -318,6 +349,23 @@ public sealed class TrayController : IDisposable
             autostartItem.Checked = Autostart.IsEnabled();
         };
         menu.Items.Add(autostartItem);
+
+        var autoAudioItem = new Forms.ToolStripMenuItem(L.T("Áudio automático (fone e alto-falantes)", "Auto-switch audio (headset and speakers)"))
+        {
+            CheckOnClick = true,
+            Checked = _settings.AutoSwitchHeadsetAudio,
+        };
+        autoAudioItem.Click += (_, _) =>
+        {
+            _settings.AutoSwitchHeadsetAudio = autoAudioItem.Checked;
+            _settings.Save();
+            if (_demo is null)
+            {
+                if (_settings.AutoSwitchHeadsetAudio) _mercuryAudioTimer.Start();
+                else _mercuryAudioTimer.Stop();
+            }
+        };
+        menu.Items.Add(autoAudioItem);
 
         menu.Items.Add(L.T("Abrir pasta de dados", "Open data folder"), null, (_, _) => OpenDataFolder());
 
@@ -356,14 +404,15 @@ public sealed class TrayController : IDisposable
     }
 
     /// <summary>Chamado de outra thread (segunda instancia do exe pedindo o painel).</summary>
-    public void ShowPanelFromAnyThread() => _ui.BeginInvoke(() => _panel.ShowNearTray());
+    public void ShowPanelFromAnyThread() => _ui.BeginInvoke(() => EnsurePanel().ShowNearTray());
 
     private void BeginRefresh(bool openPanelWhenDone = false)
     {
         if (!_turns.TryStartFull()) return;
 
-        _panel.SetBusy(true);
-        SetTrayIcon(TrayIconFactory.Create(null, _settings.LowBatteryThreshold, reading: true));
+        _panelBusy = true;
+        _panel?.SetBusy(true);
+        SetTrayIcon(null, _settings.LowBatteryThreshold, reading: true, full: false);
 
         Task.Run(async () =>
         {
@@ -372,7 +421,6 @@ public sealed class TrayController : IDisposable
                 await Task.Delay(1500); // da tempo de ver o "lendo..."
                 return Demo.Result(_demo);
             }
-            _service.EnsurePassiveListeners();
             return _service.Refresh();
         }).ContinueWith(task =>
         {
@@ -384,9 +432,11 @@ public sealed class TrayController : IDisposable
             {
                 try
                 {
-                    _panel.SetBusy(false);
+                    _panelBusy = false;
+                    _panel?.SetBusy(false);
                     ApplyResult(result);
-                    if (openPanelWhenDone) _panel.ShowNearTray();
+                    if (openPanelWhenDone) EnsurePanel().ShowNearTray();
+                    MemoryOptimizer.ScheduleTrim(2500);
                 }
                 catch (Exception ex) { Log.Error("BeginRefresh.Continue", ex); }
                 finally { _turns.EndFull(); }
@@ -433,18 +483,150 @@ public sealed class TrayController : IDisposable
         RefreshLive(passive: true, bluetooth: false);
     }
 
-    private void ApplyResult(RefreshResult result, bool notify = false)
+    private void ApplyResult(RefreshResult result, bool notify = false, bool fromMercuryProbe = false)
     {
         var before = _last;
         _last = result;
-        _panel.ShowResult(result);
-        _widget.ShowResult(result);
-        UpdateTrayIcon(result);
-        ShowFoundInOnboarding(result);
+
+        bool unchanged = before is not null && !notify && SameDeviceSnapshot(before.Devices, result.Devices);
+        if (!unchanged)
+        {
+            _panel?.ShowResult(result);
+            _widget.ShowResult(result);
+            UpdateTrayIcon(result);
+            ShowFoundInOnboarding(result);
+            if (_settings.AlertsEnabled && _demo is null) EvaluateLowBattery(result);
+            if (_demo is null) NoteDevicesSeen(result);
+        }
         if (notify && before is not null && _demo is null) AnnounceChanges(before, result);
-        if (_settings.AlertsEnabled && _demo is null) EvaluateLowBattery(result);
-        if (_demo is null) NoteDevicesSeen(result);
+        if (_demo is null && !fromMercuryProbe) SyncMercuryFromRefresh(result);
         if (_supportAfterReading is { } from) { _supportAfterReading = null; ShowSupport(from); }
+    }
+
+    private static bool SameDeviceSnapshot(IReadOnlyList<DeviceEntry> a, IReadOnlyList<DeviceEntry> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            var x = a[i];
+            var y = b[i];
+            if (!string.Equals(x.Key, y.Key, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(x.DisplayName, y.DisplayName, StringComparison.Ordinal)
+                || x.IsConnected != y.IsConnected
+                || x.Reading.Status != y.Reading.Status
+                || x.Reading.Percent != y.Reading.Percent
+                || !string.Equals(x.Reading.Level, y.Reading.Level, StringComparison.Ordinal)
+                || x.IsLive != y.IsLive)
+                return false;
+        }
+        return true;
+    }
+
+    private void SyncMercuryFromRefresh(RefreshResult result)
+    {
+        if (!_settings.AutoSwitchHeadsetAudio) return;
+
+        var mercury = result.Devices.FirstOrDefault(d =>
+            string.Equals(d.Key, Providers.MercuryProvider.DeviceKey, StringComparison.OrdinalIgnoreCase));
+
+        if (mercury is null || !mercury.IsConnected)
+        {
+            _mercuryState = MercuryLinkState.DongleAbsent;
+            _mercuryMisses = 0;
+            _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+            Interop.AudioOutputSwitcher.EnsureLaptopSpeakerIfOnDongle("Dongle removed");
+            return;
+        }
+
+        if (mercury.Reading.Status == ReadingStatus.Ok)
+        {
+            _mercuryMisses = 0;
+            _lastMercuryBatteryUtc = DateTime.UtcNow;
+            _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+            if (_mercuryState != MercuryLinkState.ConfirmedOn)
+            {
+                _mercuryState = MercuryLinkState.ConfirmedOn;
+                Interop.AudioOutputSwitcher.SwitchToDongleIfAvailable($"Mercury battery {mercury.Reading.Percent}%");
+            }
+            return;
+        }
+
+        if (_mercuryState != MercuryLinkState.ConfirmedOff)
+        {
+            _mercuryMisses = Math.Max(_mercuryMisses, 1);
+            _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(3);
+        }
+    }
+
+    private async Task ProbeMercuryTickAsync()
+    {
+        if (_demo is not null || _last is null || !_settings.AutoSwitchHeadsetAudio) return;
+        if (Interlocked.CompareExchange(ref _mercuryProbing, 1, 0) != 0) return;
+
+        try
+        {
+            var snapshot = _last;
+            bool needBattery = _mercuryState != MercuryLinkState.ConfirmedOn
+                || (DateTime.UtcNow - _lastMercuryBatteryUtc) >= TimeSpan.FromMinutes(5);
+            bool willConfirmOff = _mercuryState != MercuryLinkState.ConfirmedOff
+                && (_mercuryMisses + 1) >= ConfirmOffThreshold;
+
+            var outcome = await _service.ProbeMercuryLinkAsync(snapshot, needBattery, willConfirmOff);
+
+            if (outcome.Kind is MercuryProbeKind.Busy or MercuryProbeKind.Skipped)
+                return;
+
+            if (outcome.Kind == MercuryProbeKind.DongleAbsent)
+            {
+                _mercuryState = MercuryLinkState.DongleAbsent;
+                _mercuryMisses = 0;
+                _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+                Interop.AudioOutputSwitcher.EnsureLaptopSpeakerIfOnDongle("Dongle absent");
+                return;
+            }
+
+            if (outcome.Kind == MercuryProbeKind.Connected)
+            {
+                _mercuryMisses = 0;
+                _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+                if (outcome.Reading is { Status: ReadingStatus.Ok })
+                    _lastMercuryBatteryUtc = DateTime.UtcNow;
+
+                if (outcome.UpdatedResult is not null && ReferenceEquals(_last, snapshot))
+                    ApplyResult(outcome.UpdatedResult, notify: false, fromMercuryProbe: true);
+
+                if (_mercuryState != MercuryLinkState.ConfirmedOn)
+                {
+                    _mercuryState = MercuryLinkState.ConfirmedOn;
+                    Interop.AudioOutputSwitcher.SwitchToDongleIfAvailable("Mercury headset ON");
+                }
+                return;
+            }
+
+            if (outcome.Kind == MercuryProbeKind.NoReply)
+            {
+                if (_mercuryState == MercuryLinkState.ConfirmedOff)
+                {
+                    _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+                    return;
+                }
+
+                _mercuryMisses++;
+                if (_mercuryMisses < ConfirmOffThreshold)
+                {
+                    _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(3);
+                    return;
+                }
+
+                _mercuryState = MercuryLinkState.ConfirmedOff;
+                _mercuryAudioTimer.Interval = TimeSpan.FromSeconds(6);
+                if (outcome.UpdatedResult is not null && ReferenceEquals(_last, snapshot))
+                    ApplyResult(outcome.UpdatedResult, notify: false, fromMercuryProbe: true);
+                Interop.AudioOutputSwitcher.EnsureLaptopSpeakerIfOnDongle("Mercury confirmed OFF (5/5)");
+            }
+        }
+        catch (Exception ex) { Log.Error("ProbeMercuryTick", ex); }
+        finally { Volatile.Write(ref _mercuryProbing, 0); }
     }
 
     /// <summary>Contador da tela de apoio: so o aviso que de fato aparece.</summary>
@@ -473,16 +655,41 @@ public sealed class TrayController : IDisposable
 
         // Verde so quando todos os que tem numero estao em 100% informando a carga (o icone fala do mais fraco).
         bool full = rows.Where(r => r.ValueKind == ValueKind.Percent).ToList() is { Count: > 0 } pct && pct.All(r => r.IsFull);
-        SetTrayIcon(TrayIconFactory.Create(weakest, _settings.LowBatteryThreshold, full: full));
-        _tray.Text = TooltipText(rows);
+        SetTrayIcon(weakest, _settings.LowBatteryThreshold, reading: false, full: full);
+
+        string tip = TooltipText(rows);
+        if (!string.Equals(_lastTooltip, tip, StringComparison.Ordinal))
+        {
+            _lastTooltip = tip;
+            _tray.Text = tip;
+        }
     }
 
-    private void SetTrayIcon(System.Drawing.Icon icon)
+    private void SetTrayIcon(int? weakest, int lowThreshold, bool reading, bool full)
     {
+        int bucket = reading ? 0
+            : weakest is null ? 1
+            : weakest < lowThreshold ? 2
+            : full ? 4 : 3;
+        var key = (bucket, IsLightTaskbar());
+        if (_lastIconKey == key) return;
+        _lastIconKey = key;
+
+        var icon = TrayIconFactory.Create(weakest, lowThreshold, reading: reading, full: full);
         var previous = _currentIcon;
         _currentIcon = icon;
         _tray.Icon = icon;
         previous?.Dispose();
+    }
+
+    private static bool IsLightTaskbar()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return key?.GetValue("SystemUsesLightTheme") is int v && v == 1;
+        }
+        catch { return false; }
     }
 
     /// <summary>Uma linha por aparelho, mais fracos primeiro; o que nao cabe em 63 vira "+N".</summary>
@@ -740,13 +947,13 @@ public sealed class TrayController : IDisposable
     {
         if (_updates is null || _checkingUpdate || _pendingUpdate is not null) return;
         _checkingUpdate = true;
-        _panel.SetUpdateStatus(L.T("Procurando…", "Checking…"), false);
+        _panel?.SetUpdateStatus(L.T("Procurando…", "Checking…"), false);
         try
         {
             var info = await _updates.CheckForUpdatesAsync();
             if (info is null)
             {
-                _panel.SetUpdateStatus(fromPanel ? L.T("Você já tem a mais nova", "You have the latest") : L.T("Procurar atualização", "Check for updates"), !fromPanel);
+                _panel?.SetUpdateStatus(fromPanel ? L.T("Você já tem a mais nova", "You have the latest") : L.T("Procurar atualização", "Check for updates"), !fromPanel);
                 if (!quiet) ShowBalloon(AppInfo.Name, L.T($"Você já está na versão mais nova ({AppInfo.Version}).", $"You’re on the latest version ({AppInfo.Version})."), Forms.ToolTipIcon.Info);
                 return;
             }
@@ -759,14 +966,14 @@ public sealed class TrayController : IDisposable
             // em 2026-11-03). Volta quieto pelo --startup, como no login.
             if (AppInfo.IsTest) { ApplyUpdate(); return; }
             if (_updateItem is not null) _updateItem.Text = L.T($"Reiniciar e atualizar para {version}", $"Restart and update to {version}");
-            _panel.SetUpdateStatus(L.T($"Reiniciar e atualizar para {version}", $"Restart and update to {version}"), true);
+            _panel?.SetUpdateStatus(L.T($"Reiniciar e atualizar para {version}", $"Restart and update to {version}"), true);
             ShowBalloon(L.T("Atualização pronta", "Update ready"), L.T($"{AppInfo.Name} {version}: clique aqui para reiniciar e atualizar.", $"{AppInfo.Name} {version}: click here to restart and update."), Forms.ToolTipIcon.Info);
             _balloonIsUpdate = true;
         }
         catch (Exception ex)
         {
             Log.Error("Atualizador", ex);
-            _panel.SetUpdateStatus(fromPanel ? L.T("Não deu; tentar de novo", "Didn’t work; try again") : L.T("Procurar atualização", "Check for updates"), true);
+            _panel?.SetUpdateStatus(fromPanel ? L.T("Não deu; tentar de novo", "Didn’t work; try again") : L.T("Procurar atualização", "Check for updates"), true);
             if (!quiet) ShowBalloon(AppInfo.Name, L.T("Não deu para procurar atualização. Detalhes no log.", "Couldn’t check for updates. Details in the log."), Forms.ToolTipIcon.Warning);
         }
         finally { _checkingUpdate = false; }
@@ -819,13 +1026,14 @@ public sealed class TrayController : IDisposable
         Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         Theme.Changed -= OnThemeChanged;
         _bluetoothTimer.Stop();
+        _mercuryAudioTimer.Stop();
         _updateTimer.Stop();
         _arrivalSettle.Stop();
         _devicesSettle.Stop();
         _watch?.Dispose();
         try { _service.Dispose(); } catch { }
         try { _tray.Dispose(); } catch { }
-        try { _panel.Close(); } catch { }
+        try { _panel?.Close(); } catch { }
         try { _widget.Close(); } catch { }
         _currentIcon?.Dispose();
     }

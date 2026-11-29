@@ -19,7 +19,7 @@ public partial class PanelWindow : Window
     private DateTime _hiddenByDeactivateAt = DateTime.MinValue;
 
     private static readonly TimeSpan AutoCloseAfter = TimeSpan.FromSeconds(15);
-    private readonly System.Windows.Threading.DispatcherTimer _outsideCheck = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly System.Windows.Threading.DispatcherTimer _outsideCheck = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private DateTime _lastInsideAt;
     private bool _wasDown;
 
@@ -191,6 +191,7 @@ public partial class PanelWindow : Window
     public void ShowResult(RefreshResult result)
     {
         _last = result;
+        if (!IsVisible && !_showcase) return;
         Render();
     }
 

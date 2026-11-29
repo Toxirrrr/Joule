@@ -123,27 +123,58 @@ internal sealed class BlurUnderlay : IDisposable
         Sync();
     }
 
+    private int _lastLeft, _lastTop, _lastW = -1, _lastH = -1;
+    private float _lastRadius = -1, _lastOpacity = -1;
+    private bool _lastShow;
+    private Int32Rect[] _lastShapes = Array.Empty<Int32Rect>();
+
     private void Sync()
     {
         if (!GetWindowRect(_ownerHwnd, out var r)) return;
         int w = r.Right - r.Left, h = r.Bottom - r.Top;
         var shapes = _shapes ?? new[] { new Int32Rect(0, 0, w, h) };
-        bool show = shapes.Count > 0 && _root.Opacity > 0 && IsWindowVisible(_ownerHwnd) && !IsIconic(_ownerHwnd);
+        float opacity = _root.Opacity;
+        bool show = shapes.Count > 0 && opacity > 0 && IsWindowVisible(_ownerHwnd) && !IsIconic(_ownerHwnd);
 
-        _root.Children.RemoveAll();
-        if (show)
-            foreach (var s in shapes)
+        bool sameShapes = _lastShapes.Length == shapes.Count;
+        if (sameShapes)
+        {
+            for (int i = 0; i < shapes.Count; i++)
             {
-                var clip = _compositor!.CreateRoundedRectangleGeometry();
-                clip.Size = new Vector2(s.Width, s.Height);
-                clip.CornerRadius = new Vector2(_radius, _radius);
-                var sprite = _compositor.CreateSpriteVisual();
-                sprite.Brush = _brush;
-                sprite.Offset = new Vector3(s.X, s.Y, 0);
-                sprite.Size = new Vector2(s.Width, s.Height);
-                sprite.Clip = _compositor.CreateGeometricClip(clip);
-                _root.Children.InsertAtTop(sprite);
+                if (_lastShapes[i] != shapes[i]) { sameShapes = false; break; }
             }
+        }
+
+        if (sameShapes && r.Left == _lastLeft && r.Top == _lastTop && w == _lastW && h == _lastH
+            && _radius == _lastRadius && opacity == _lastOpacity && show == _lastShow)
+            return;
+
+        if (!sameShapes || _radius != _lastRadius || show != _lastShow)
+        {
+            _root.Children.RemoveAll();
+            if (show)
+                foreach (var s in shapes)
+                {
+                    var clip = _compositor!.CreateRoundedRectangleGeometry();
+                    clip.Size = new Vector2(s.Width, s.Height);
+                    clip.CornerRadius = new Vector2(_radius, _radius);
+                    var sprite = _compositor.CreateSpriteVisual();
+                    sprite.Brush = _brush;
+                    sprite.Offset = new Vector3(s.X, s.Y, 0);
+                    sprite.Size = new Vector2(s.Width, s.Height);
+                    sprite.Clip = _compositor.CreateGeometricClip(clip);
+                    _root.Children.InsertAtTop(sprite);
+                }
+            _lastShapes = shapes.ToArray();
+        }
+
+        _lastLeft = r.Left;
+        _lastTop = r.Top;
+        _lastW = w;
+        _lastH = h;
+        _lastRadius = _radius;
+        _lastOpacity = opacity;
+        _lastShow = show;
 
         // Logo abaixo da janela do app, nunca por cima do texto dela.
         SetWindowPos(_host.Handle, _ownerHwnd, r.Left, r.Top, w, h,

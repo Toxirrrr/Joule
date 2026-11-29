@@ -5,6 +5,10 @@ namespace BatteryTray.Core;
 /// <summary>Aparelho que acabou de entrar, antes da leitura: o aviso mostra o nome com "Lendo...".</summary>
 public sealed record Arriving(string Key, string Name, DeviceKind Kind);
 
+public enum MercuryProbeKind { Busy, Skipped, DongleAbsent, Connected, NoReply }
+
+public sealed record MercuryProbeOutcome(MercuryProbeKind Kind, BatteryReading? Reading, RefreshResult? UpdatedResult);
+
 public sealed class RefreshResult
 {
     public required IReadOnlyList<DeviceEntry> Devices { get; init; }
@@ -278,6 +282,7 @@ public sealed class ReadingService : IDisposable
     {
         HidRequest.NewReading(_settings.ListenOnly, _settings.AskAllowedVids);
         List<HidCollection> collections = HidInventory.Scan();
+        EnsurePassiveListeners(collections);
         Log.Write($"Refresh: {collections.Count} colecoes HID presentes.");
 
         var entries = new List<DeviceEntry>();
@@ -382,6 +387,7 @@ public sealed class ReadingService : IDisposable
     /// <summary>Linha "sem suporte" de um VID:PID sem provider; null se um provider autonomo ja o lista (Logitech, Razer).</summary>
     private DeviceEntry? Unsupported(string id, List<HidCollection> group)
     {
+        if (group.All(Providers.CompxProvider.IsBleGatt)) return null;
         var first = group[0];
         if (_registry.StandaloneProviders.Any(p => p.Handles(first.Vid, first.Pid))) return null;
         string name = Known.Name(first.Vid, first.Pid)
@@ -506,14 +512,110 @@ public sealed class ReadingService : IDisposable
         if (!_settings.PassiveListenersEnabled) return;
         try
         {
-            var collections = HidInventory.Scan();
-            foreach (var provider in _registry.HidProviders.OfType<IPassiveListenerProvider>())
-            {
-                try { provider.EnsureListening(collections); }
-                catch (Exception ex) { Log.Error("EnsureListening", ex); }
-            }
+            EnsurePassiveListeners(HidInventory.Scan());
         }
         catch (Exception ex) { Log.Error("EnsurePassiveListeners", ex); }
+    }
+
+    public void EnsurePassiveListeners(IReadOnlyList<HidCollection> collections)
+    {
+        if (!_settings.PassiveListenersEnabled) return;
+        foreach (var provider in _registry.HidProviders.OfType<IPassiveListenerProvider>())
+        {
+            try { provider.EnsureListening(collections); }
+            catch (Exception ex) { Log.Error("EnsureListening", ex); }
+        }
+    }
+
+    public async Task<MercuryProbeOutcome> ProbeMercuryLinkAsync(RefreshResult? previous, bool readFullBattery, bool markNoDataInUi)
+    {
+        if (_settings.ListenOnly || !_settings.AskAllowedVids.Any(v => v.Equals("373B", StringComparison.OrdinalIgnoreCase)))
+            return new(MercuryProbeKind.Skipped, null, null);
+
+        if (!await _oneAtATime.WaitAsync(0).ConfigureAwait(false))
+            return new(MercuryProbeKind.Busy, null, null);
+
+        try
+        {
+            var target = Providers.MercuryProvider.FindTarget(_lastCollections);
+            if (target is null || !Providers.MercuryProvider.IsPathPresent(target))
+                return new(MercuryProbeKind.DongleAbsent, null, null);
+
+            HidRequest.NewReading(_settings.ListenOnly, _settings.AskAllowedVids);
+
+            bool alive = await Providers.MercuryProvider.PingHeadsetAsync(target).ConfigureAwait(false);
+            if (!alive)
+            {
+                await Task.Delay(150).ConfigureAwait(false);
+                alive = await Providers.MercuryProvider.PingHeadsetAsync(target).ConfigureAwait(false);
+            }
+
+            if (!alive)
+            {
+                RefreshResult? offResult = null;
+                if (markNoDataInUi && previous is not null)
+                {
+                    var noData = BatteryReading.NoData(L.T("fone sem resposta ou consulta desabilitada", "headset did not respond or queries are disabled"));
+                    offResult = WithMercuryReading(previous, target.HardwareId, noData);
+                }
+                return new(MercuryProbeKind.NoReply, null, offResult);
+            }
+
+            if (readFullBattery)
+            {
+                var reading = await Providers.MercuryProvider.ReadBatteryAsync(target).ConfigureAwait(false);
+                if (reading.Status != ReadingStatus.Ok)
+                    return new(MercuryProbeKind.NoReply, null, null);
+
+                var prevCached = _cache.Get(Providers.MercuryProvider.DeviceKey);
+                bool changed = prevCached is null
+                    || prevCached.Percent != reading.Percent
+                    || prevCached.Charging != (reading.Status == ReadingStatus.Charging);
+                _cache.Update(Providers.MercuryProvider.DeviceKey, "ATK Mercury I / M1", target.HardwareId, reading);
+                if (changed) _cache.Save();
+
+                var onResult = previous is not null ? WithMercuryReading(previous, target.HardwareId, reading) : null;
+                return new(MercuryProbeKind.Connected, reading, onResult);
+            }
+
+            return new(MercuryProbeKind.Connected, null, null);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("ProbeMercuryLink", ex);
+            return new(MercuryProbeKind.NoReply, null, null);
+        }
+        finally
+        {
+            _oneAtATime.Release();
+        }
+    }
+
+    private RefreshResult WithMercuryReading(RefreshResult previous, string hardwareId, BatteryReading reading)
+    {
+        var updatedEntry = new DeviceEntry
+        {
+            Key = Providers.MercuryProvider.DeviceKey,
+            DisplayName = "ATK Mercury I / M1",
+            HardwareId = hardwareId,
+            ProviderName = "ATK Mercury",
+            Kind = DeviceKind.Headset,
+            Origin = "Dongle",
+            IsConnected = true,
+            Reading = reading,
+            Cache = _cache.Get(Providers.MercuryProvider.DeviceKey),
+        };
+        var devices = previous.Devices
+            .Where(d => !string.Equals(d.Key, Providers.MercuryProvider.DeviceKey, StringComparison.OrdinalIgnoreCase))
+            .Append(updatedEntry)
+            .ToList();
+        devices.Sort(CompareForDisplay);
+        return new RefreshResult
+        {
+            Devices = devices,
+            WhenUtc = reading.Status == ReadingStatus.Ok ? DateTime.UtcNow : previous.WhenUtc,
+            FatalError = previous.FatalError,
+        };
     }
 
     public void Dispose()

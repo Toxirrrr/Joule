@@ -80,6 +80,8 @@ uma captura mostrando o Joule lendo no próprio PC (novembro de 2026).
 | Pulsar TenZ Signature Edition | receptor Pulsar 8K |
 | SteelSeries Arctis Nova 3P / 3X | dongle |
 | Logitech G733 | dongle |
+| GravaStar Mercury X PRO | Bluetooth (LE `3554:F533`) |
+| VXE V1 | Bluetooth |
 
 ## Não testados
 

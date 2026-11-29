@@ -80,6 +80,8 @@ showing Joule reading it on their own PC (November 2026).
 | Pulsar TenZ Signature Edition | Pulsar 8K receiver |
 | SteelSeries Arctis Nova 3P / 3X | dongle |
 | Logitech G733 | dongle |
+| GravaStar Mercury X PRO | Bluetooth (LE `3554:F533`) |
+| VXE V1 | Bluetooth |
 
 ## Not tested
 

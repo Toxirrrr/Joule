@@ -50,6 +50,9 @@ internal static class Program
 
         AppPaths.EnsureDir();
 
+        MemoryOptimizer.ApplyProcessEcoMode();
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+
         var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
         app.DispatcherUnhandledException += (_, e) =>
         {

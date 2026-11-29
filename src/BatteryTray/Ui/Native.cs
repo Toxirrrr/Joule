@@ -277,6 +277,10 @@ internal static class Native
         return (info.Device ?? "", new PixelRect(info.Work.Left, info.Work.Top, info.Work.Right, info.Work.Bottom));
     }
 
+    private static IntPtr _lastFgHwnd;
+    private static Rect _lastFgRect;
+    private static bool _lastFgFullscreen;
+
     /// <summary>
     /// A janela da frente cobre o monitor inteiro (jogo, video em tela cheia,
     /// apresentacao)? O widget se esconde para nao ficar por cima. Area de
@@ -288,23 +292,42 @@ internal static class Native
         IntPtr fg = GetForegroundWindow();
         if (fg == IntPtr.Zero) return false;
 
+        if (fg == _lastFgHwnd && GetWindowRect(fg, out var cachedR)
+            && cachedR.Left == _lastFgRect.Left && cachedR.Top == _lastFgRect.Top
+            && cachedR.Right == _lastFgRect.Right && cachedR.Bottom == _lastFgRect.Bottom)
+            return _lastFgFullscreen;
+
         GetWindowThreadProcessId(fg, out int pid);
         if (pid == Environment.ProcessId) return false;
 
         var cls = new System.Text.StringBuilder(64);
         GetClassName(fg, cls, cls.Capacity);
-        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
+        if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+        {
+            _lastFgHwnd = fg;
+            _lastFgRect = default;
+            _lastFgFullscreen = false;
+            return false;
+        }
 
         if (!GetWindowRect(fg, out var r)) return false;
         IntPtr monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         IntPtr mine = new WindowInteropHelper(onSameMonitorAs).Handle;
-        if (mine != IntPtr.Zero && MonitorFromWindow(mine, MONITOR_DEFAULTTONEAREST) != monitor) return false;
+        bool fs = false;
+        if (mine == IntPtr.Zero || MonitorFromWindow(mine, MONITOR_DEFAULTTONEAREST) == monitor)
+        {
+            var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                fs = r.Left <= info.Monitor.Left && r.Top <= info.Monitor.Top
+                    && r.Right >= info.Monitor.Right && r.Bottom >= info.Monitor.Bottom;
+            }
+        }
 
-        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfo(monitor, ref info)) return false;
-
-        return r.Left <= info.Monitor.Left && r.Top <= info.Monitor.Top
-            && r.Right >= info.Monitor.Right && r.Bottom >= info.Monitor.Bottom;
+        _lastFgHwnd = fg;
+        _lastFgRect = r;
+        _lastFgFullscreen = fs;
+        return fs;
     }
 
     /// <summary>Fora da barra de tarefas e do Alt+Tab; opcionalmente sem roubar o foco e sem pegar clique.</summary>

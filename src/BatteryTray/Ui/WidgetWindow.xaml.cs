@@ -31,7 +31,7 @@ public partial class WidgetWindow : Window
     private readonly DispatcherTimer _collapseDelay = new() { Interval = TimeSpan.FromMilliseconds(400) };
 
     /// <summary>Nao le dispositivo nenhum: so pergunta ao Windows qual janela esta na frente.</summary>
-    private readonly DispatcherTimer _fullscreenCheck = new() { Interval = TimeSpan.FromSeconds(2) };
+    private readonly DispatcherTimer _fullscreenCheck = new() { Interval = TimeSpan.FromSeconds(5) };
 
     // Aviso de conexao (pagina aprovada em 2026-11-10): um por vez, na fila.
     private Notice? _notice;
@@ -344,8 +344,10 @@ public partial class WidgetWindow : Window
     /// <summary>O desfoque so atras do cartao e da lingueta (o resto da janela e' transparente e deixa o clique passar).</summary>
     private void UpdateBlur()
     {
+        bool want = Theme.Blur && Strip.Visibility == Visibility.Visible && Card.ActualWidth > 0;
+        if (!want && _blur is null) return;
         var shapes = new List<Int32Rect>();
-        if (Theme.Blur && Strip.Visibility == Visibility.Visible && Card.ActualWidth > 0)
+        if (want)
         {
             var dpi = VisualTreeHelper.GetDpi(this);
             Int32Rect Px(FrameworkElement el, double grow)

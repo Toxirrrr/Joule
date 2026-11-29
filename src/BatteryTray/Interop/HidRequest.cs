@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using BatteryTray.Core;
@@ -270,6 +271,49 @@ public sealed class HidRequest : IDisposable
                 if (!isBusy(reply)) return reply;
             }
             return null;
+        }
+        finally
+        {
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        }
+    }
+
+    public static async Task<byte[]?> FeatureAsync(HidCollection target, byte[] request, int waitMs)
+    {
+        if (target.FeatureLen != request.Length || !Permitted(target)) return null;
+        if (OverCap()) return null;
+        Interlocked.Increment(ref _sent);
+
+        var sendBuf = ArrayPool<byte>.Shared.Rent(request.Length);
+        IntPtr handle = INVALID_HANDLE_VALUE;
+        try
+        {
+            Array.Copy(request, sendBuf, request.Length);
+            handle = CreateFile(target.Path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (handle == INVALID_HANDLE_VALUE) return null;
+
+            if (!HidD_SetFeature(handle, sendBuf, request.Length))
+            {
+                if (OverCap()) return null;
+                CloseHandle(handle);
+                handle = CreateFile(target.Path, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (handle == INVALID_HANDLE_VALUE) return null;
+                Array.Copy(request, sendBuf, request.Length);
+                if (!HidD_SetFeature(handle, sendBuf, request.Length)) return null;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(sendBuf);
+        }
+
+        try
+        {
+            await Task.Delay(waitMs).ConfigureAwait(false);
+            var reply = new byte[request.Length];
+            reply[0] = request[0];
+            return HidD_GetFeature(handle, reply, reply.Length) ? reply : null;
         }
         finally
         {

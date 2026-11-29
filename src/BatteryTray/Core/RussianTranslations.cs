@@ -254,6 +254,8 @@ internal static partial class RussianTranslations
         ["wired; this interface does not report a trustworthy percentage"] = "подключено по кабелю; этот интерфейс не сообщает достоверный процент",
         ["wired; the receiver did not report a trustworthy percentage"] = "подключено по кабелю; ресивер не сообщил достоверный процент",
         ["XInput doesn’t report the level when wired"] = "XInput не сообщает уровень при подключении кабелем",
+        ["Auto-switch audio (headset and speakers)"] = "Автозвук (гарнитура и динамики)",
+        ["Built-in touchpad, no battery."] = "Встроенный тачпад, без батареи.",
     };
 
     public static string Translate(string english)

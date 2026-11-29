@@ -36,6 +36,7 @@ public sealed class CompxProvider : IStandaloneProvider
         [(0x3554, 0xF58C)] = "VXE R1 PRO",
         [(0x3554, 0xF58F)] = "VXE (mouse)",
         [(0x3554, 0xF527)] = "Zaopin ZPW MAX (8K)",
+        [(0x3554, 0xF533)] = "GravaStar Mercury X PRO",
         [(0x373B, 0x1014)] = "ATK F1 PRO",
         [(0x373B, 0x1015)] = "ATK F1 PRO MAX",
         [(0x373B, 0x1016)] = "ATK X1 PRO",
@@ -264,9 +265,12 @@ public sealed class CompxProvider : IStandaloneProvider
         _ => "VGN/VXE",
     };
 
+    internal static bool IsBleGatt(HidCollection c) =>
+        c.Path.Contains("{00001812-0000-1000-8000-00805f9b34fb}", StringComparison.OrdinalIgnoreCase);
+
     public IEnumerable<DeviceEntry> Discover(IReadOnlyList<HidCollection> collections)
     {
-        foreach (var group in collections.Where(c => Handles(c.Vid, c.Pid)).GroupBy(c => (c.Vid, c.Pid)))
+        foreach (var group in collections.Where(c => Handles(c.Vid, c.Pid) && !IsBleGatt(c)).GroupBy(c => (c.Vid, c.Pid)))
         {
             var (vid, pid) = group.Key;
             string? product = group.Select(c => c.Product).FirstOrDefault(p => !string.IsNullOrWhiteSpace(p));
